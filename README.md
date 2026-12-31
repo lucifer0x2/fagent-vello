@@ -74,7 +74,7 @@ gone.
 ## Working on it
 
 ```sh
-cargo test --release -p vello_gpu
+cargo test --release -p vello_gpu --features multithreading    # without it, those of `parallel` are left out
 cargo test --release -p vello_common
 cargo test --release -p vello_cpu
 cargo test --release -p vello_gpu_shaders
