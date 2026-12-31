@@ -507,6 +507,49 @@ mod tests {
     }
 
     #[test]
+    fn without_a_deviation_the_shape_is_sharp() {
+        let cases: [((f64, f64), [f64; 4]); 4] = [
+            ((120.0, 90.0), [40.0; 4]),
+            ((90.0, 90.0), [45.0; 4]),
+            ((120.4, 90.7), [2.0, 60.0, 10.0, 25.0]),
+            ((900.0, 700.0), [350.0; 4]),
+        ];
+        for (size, radii) in cases {
+            let [a, b, c, d] = radii;
+            let corners = RoundedRectRadii::new(a, b, c, d);
+            for s in [0.0, 1e-5, 1e-4, 1e-3] {
+                let (alpha, width, from) = drawn(size, corners, s, false);
+                for (i, alpha) in alpha.into_iter().enumerate() {
+                    let (row, column) = (i / usize::from(width), i % usize::from(width));
+                    let (x, y) = (column as f64 + 0.5 - from, row as f64 + 0.5 - from);
+                    let (right, down) = (x > size.0 / 2.0, y > size.1 / 2.0);
+                    let r = match (right, down) {
+                        (false, false) => a,
+                        (true, false) => b,
+                        (true, true) => c,
+                        (false, true) => d,
+                    };
+                    // From the center of the arc, or from the edges where there is none.
+                    let across = r - if right { size.0 - x } else { x };
+                    let along = r - if down { size.1 - y } else { y };
+                    let outside = if across > 0.0 && along > 0.0 {
+                        across.hypot(along) - r
+                    } else {
+                        across.max(along) - r
+                    };
+                    if outside.abs() > 1.0 {
+                        let is = if outside > 0.0 { 0 } else { 255_u8 };
+                        assert!(
+                            alpha.abs_diff(is) <= 3,
+                            "{size:?} {radii:?} blurred by {s}: {alpha} and not {is} at {x}, {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn corners_have_room_beside_each_other() {
         let (whole, ..) = drawn((60.0, 40.0), 20.0, 4.0, false);
         let (large, ..) = drawn((60.0, 40.0), 500.0, 4.0, false);

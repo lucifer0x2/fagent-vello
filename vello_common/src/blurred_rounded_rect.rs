@@ -15,7 +15,8 @@
 //! more of them than their area, their middle and how far they spread along the edge.
 //!
 //! The result is within 1.5/255 of the blur of an opaque shape, for any size, radii and deviation;
-//! `vello_cpu` tests this. Its painter and `blurred_rounded_rect.wesl` compute the same.
+//! `vello_cpu` tests this. Its painter and `blurred_rounded_rect.wesl` compute the same. A deviation
+//! that is less than 1e-5 of the largest radius is drawn as that much.
 use crate::color::{AlphaColor, Srgb};
 use crate::kurbo::{Rect, RoundedRectRadii};
 
@@ -116,13 +117,16 @@ const SMALL_CORNER: f32 = 2.0;
 /// `height`, and the sliver for a radius of 1.
 pub(crate) fn fitted(corners: BlurredCorners, width: f64, height: f64) -> ([f32; 4], Sliver) {
     let BlurredCorners { radii, sliver } = corners;
+    // An infinite one, or two whose sum is, would leave no radius at all. The bound is far beyond any
+    // side.
+    #[expect(clippy::manual_clamp, reason = "`clamp` keeps NaN, which is no radius")]
     let radii = [
         radii.top_left,
         radii.top_right,
         radii.bottom_right,
         radii.bottom_left,
     ]
-    .map(|radius| radius.max(0.0));
+    .map(|radius| radius.max(0.0).min(1e30));
     let sides = [width, height, width, height];
     let fit = (0..4).fold(1.0_f64, |fit, side| {
         let along = radii[side] + radii[(side + 1) % 4];
@@ -150,4 +154,31 @@ pub(crate) fn fitted(corners: BlurredCorners, width: f64, height: f64) -> ([f32;
     #[expect(clippy::cast_possible_truncation, reason = "precise enough")]
     let radii = radii.map(|radius| (radius * fit) as f32);
     (radii, sliver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fitted;
+    use crate::kurbo::RoundedRectRadii;
+
+    fn radii(a: f64, b: f64, c: f64, d: f64) -> [f32; 4] {
+        fitted(RoundedRectRadii::new(a, b, c, d).into(), 120.0, 90.0).0
+    }
+
+    #[test]
+    fn an_infinite_radius_is_a_very_large_one() {
+        for large in [1e9, 1e30, f64::from(f32::MAX), f64::MAX, f64::INFINITY] {
+            assert_eq!(radii(large, large, large, large), [45.0; 4], "{large}");
+            // The others are nothing beside it.
+            let [one, others @ ..] = radii(large, 20.0, 0.0, 20.0);
+            assert_eq!(one, 90.0, "{large}");
+            assert!(others.iter().all(|r| (0.0..1e-5).contains(r)), "{others:?}");
+        }
+        assert_eq!(radii(f64::NAN, 20.0, -5.0, 20.0), [0.0, 20.0, 0.0, 20.0]);
+        // Two along a side, one of them finite.
+        assert_eq!(
+            radii(f64::INFINITY, f64::MAX, 0.0, 0.0),
+            [60.0, 60.0, 0.0, 0.0]
+        );
+    }
 }

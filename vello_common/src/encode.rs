@@ -934,10 +934,15 @@ impl EncodeExt for BlurredRoundedRectangle {
         let width = rect.width() as f32;
         let height = rect.height() as f32;
 
-        // To avoid divide by 0; potentially should be a bigger number for antialiasing.
-        let std_dev = self.std_dev.max(1e-6);
-
         let (radii, sliver) = fitted(self.corners, rect.width(), rect.height());
+
+        // To avoid divide by 0; potentially should be a bigger number for antialiasing.
+        // It also goes with the largest radius: a round corner is an integral over a few deviations
+        // along its arc, and where these are only some steps of an `f32` at the size of the arc, it
+        // comes out as noise. A blur that is narrower than this beside its radius is drawn wider.
+        let std_dev = radii.iter().fold(self.std_dev.max(1e-6), |least, radius| {
+            least.max(1e-5 * radius)
+        });
 
         let encoded = EncodedBlurredRoundedRectangle {
             width,
