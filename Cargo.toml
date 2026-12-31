@@ -1,0 +1,10 @@
+[workspace]
+members = ["vello_common", "vello_gpu", "vello_gpu_shaders"]
+resolver = "2"
+
+# The crates name each other by version, as published. `glifo` from crates.io gets this
+# `vello_common` too.
+[patch.crates-io]
+vello_common = { path = "vello_common" }
+vello_gpu = { path = "vello_gpu" }
+vello_gpu_shaders = { path = "vello_gpu_shaders" }

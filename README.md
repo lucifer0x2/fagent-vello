@@ -1,21 +1,36 @@
-# Vendored crates
+# fagent-vello
 
-`[patch.crates-io]` in the workspace's `Cargo.toml` replaces the published crates with these. A
-workspace of its own that builds one of our crates needs that as well (`spikes/native-icc-parity`).
+The parts of [Vello](https://github.com/linebender/vello) that
+[FAgent](https://github.com/lucifer0x2/FAgent) changes: `vello_gpu`, `vello_common` and
+`vello_gpu_shaders`, each from version 0.4.0 on crates.io (upstream commit
+`b7e8f523b45c07a5edb806bb7241ef5afe34a882`, `Apache-2.0 OR MIT`). This is no release of Vello, and
+Linebender has no part in it: use the crates on crates.io unless you build FAgent.
 
-## `vello_gpu`
+The history up to the first commit that adds `vello_gpu_shaders` was made in `vendor/` of FAgent, and
+"task" numbers in it are FAgent's.
 
-Version 0.4.0 from crates.io (upstream commit `b7e8f523b45c07a5edb806bb7241ef5afe34a882`,
-`Apache-2.0 OR MIT`, licence files in the directory), without its example and lock file.
+## Which side a problem is on
 
-**Why.** The desktop app draws the board anew for every zoom step. Turning about 23,500 glyph
-outlines into sparse strips took most of that time, all of it on the UI thread. `vello_cpu` can do
-this on several threads, `vello_gpu` cannot (0.5.0 neither). See "Zoom band" in
-[docs/DESKTOP.md](../docs/DESKTOP.md).
+| What is wrong | Where to look |
+| --- | --- |
+| How a pixel of a color, gradient, image, computed blur or blend comes out | `vello_gpu_shaders/shaders/` |
+| A path that is lost, coarse or cut wrong; what a blur filter or gradient is given | `vello_common/src/` |
+| Order, layers, passes, textures, memory of the GPU, strip threads | `vello_gpu/src/` |
+| Which shapes, layers, shadows and pictures a design becomes; what a clip or a node with an effect needs | FAgent, `crates/paint-vello` |
+| When the board is drawn, how much of it, at which zoom | FAgent, `crates/desktop/src/render`, `crates/engine-wasm` |
 
-**What is different.** Most of it is for native callers that turn on the feature `multithreading`.
-Without the feature, as in the web viewer, scenes are recorded the way upstream does, but for the
-bounds of paths, and for the boxes and blurs that `src/boxes.rs` makes rectangles of.
+FAgent only tells Vello what to draw. If a small scene made with `vello_gpu::Scene` alone shows the
+problem, it is on this side.
+
+## What is different
+
+### `vello_gpu`
+
+The desktop app draws the board anew for every zoom step. Turning about 23,500 glyph outlines into
+sparse strips took most of that time, all of it on the UI thread. `vello_cpu` can do this on several
+threads, `vello_gpu` cannot (0.5.0 neither). Most of what is different is for native callers that turn
+on the feature `multithreading`. Without it, as in the web viewer, scenes are recorded the way upstream
+does, but for the bounds of paths, and for the boxes and blurs that `src/boxes.rs` makes rectangles of.
 
 | Where | What |
 | --- | --- |
@@ -29,64 +44,66 @@ bounds of paths, and for the boxes and blurs that `src/boxes.rs` makes rectangle
 | `src/render/wgpu/` | New: `Renderer::layer_memory` and `Renderer::release_layer_textures`. Upstream only grows layer textures, and frees them together with everything else (`reset_and_shrink`). A blend pass whose clips have no strips is left out (`passes/blend.rs`): wgpu panics for it, also upstream. New: `Renderer::create_transient_depth_texture_view`, a depth texture without memory where the GPU has such, and `Renderer::depth_memory` and `Renderer::release_depth_texture` for the one that takes its place in scenes with several passes over the target and something opaque there. Without that, a scene is drawn without depth. The last pass discards the depth. |
 | `src/lib.rs`, `Cargo.toml` | The modules and the feature. The example, the development dependencies and one test that needs a font from upstream's repository are gone. |
 
-Everything that is upstream's keeps upstream's formatting and lints; `cargo fmt` and `cargo clippy` of
-the workspace do not look in here. To see the difference to upstream:
+### `vello_common`
+
+A path with a nearly straight cubic could vanish as a whole, at some sizes and not at others: its
+flattening divided by zero, and a path with a point that is not a number is left out. Glyphs of
+OpenType fonts with cubic curves could get lost that way. Upstream fixed it in linebender/vello#2104,
+which is in 0.5.0. The two lines of that fix, in `estimate_subdiv_simd` of `src/flatten_simd.rs`, are
+all that is different. `vello_cpu` and `glifo` use this copy as well, so it is also what FAgent's
+exports are drawn with.
+
+### `vello_gpu_shaders`
+
+As published.
+
+## Working on it
 
 ```sh
-curl -sL https://static.crates.io/crates/vello_gpu/vello_gpu-0.4.0.crate | tar xz -C "$TMPDIR"
-diff -ru "$TMPDIR/vello_gpu-0.4.0" vendor/vello_gpu
+cargo test --release -p vello_gpu
+cargo test --release -p vello_common
+cargo test --release -p vello_gpu_shaders
 ```
 
-**Tests.** `cargo test --release -p vello_gpu` runs upstream's unit tests and those of `parallel`,
-which compare scenes recorded with and without threads: commands, paints, strips and alphas. Those of
-`boxes` compare what boxes cover with and without strips.
-`cargo test -p fagent-desktop --lib strip_tests` does so for the board, and compares its pixels;
-`box_tests` there compares those of boxes and blurs, and `depth_tests` those with every kind of depth
-texture.
+These are upstream's unit tests and those of `parallel` and `boxes` in `vello_gpu`: scenes recorded with
+and without threads are the same, commands, paints, strips and alphas, and boxes cover the same with and
+without strips. What needs a GPU is tested in FAgent, on whole boards: `cargo test -p fagent-desktop
+--lib` (`strip_tests`, `box_tests`, `depth_tests`) and `cargo test --release -p fagent-paint-vello
+--features gpu`.
 
-**License.** The MIT notice has to be in every copy of a program that contains the crate.
-`scripts/package-engine-wasm.mjs` puts it beside the web viewer's module, and so into Docker images
-and native releases. `scripts/release/third-party.mjs` puts it into the `THIRD-PARTY-LICENSES.txt` of
-the packaged desktop app and server.
-
-**Update.** Replace the directory with the new version in one commit, without its example and lock
-file. Apply the difference above in the next one, set the versions in the crates that use it, and run
-the tests. `vello_common`, `vello_cpu` and `glifo` have to be of the release that goes with it. That can
-change exported pixels, so it is a decision of its own: 0.5.0 clips filter layers, as those of blurred
-shadows are, to what can reach the view (linebender/vello#2094), and 0.4.0 does not.
-
-**Drop.** When upstream generates strips on several threads: remove the directory and the patch,
-call upstream's API in `crates/desktop/src/render/vello_target.rs`, and let `GpuPainter` in
-`crates/paint-vello/src/gpu.rs` use the default `fill_outlines` or what upstream has for it.
-
-## `vello_common`
-
-Version 0.4.0 from crates.io (upstream commit `b7e8f523b45c07a5edb806bb7241ef5afe34a882`,
-`Apache-2.0 OR MIT`, licence files in the directory), without its lock file. `vello_gpu`, `vello_cpu`
-and `glifo` all use this copy, so it is also what exports and the web viewer draw with.
-
-**Why.** A path with a nearly straight cubic could vanish as a whole, at some sizes and not at
-others: its flattening divided by zero, and a path with a point that is not a number is left out.
-Glyphs of OpenType fonts with cubic curves could get lost that way, on boards and in exports. Vector
-nodes reach Vello as lines and never did. Upstream fixed it in linebender/vello#2104, which is in
-0.5.0. That version flattens curves as this copy does, but clips filter layers in another way than
-0.4.0, which can change exports.
-
-**What is different.** The two lines of that fix, in `estimate_subdiv_simd` of `src/flatten_simd.rs`.
-Ordinary shapes stay as they are: 1.2 million random boxes, ellipses and curves gave the same lines
-bit for bit. Of 400,000 gentle curves on half pixels, 16 were lost before and none is now, and 2 got
-other lines.
+FAgent takes these crates from here by commit, in `[patch.crates-io]` of its `Cargo.toml`. To try a
+change before it is pushed, point it at a checkout next to it, and do not commit the `Cargo.lock` that
+comes of it:
 
 ```sh
-curl -sL https://static.crates.io/crates/vello_common/vello_common-0.4.0.crate | tar xz -C "$TMPDIR"
-diff -ru "$TMPDIR/vello_common-0.4.0" vendor/vello_common
+cargo test -p fagent-desktop --lib \
+  --config 'patch.crates-io.vello_gpu.path="../fagent-vello/vello_gpu"' \
+  --config 'patch.crates-io.vello_common.path="../fagent-vello/vello_common"' \
+  --config 'patch.crates-io.vello_gpu_shaders.path="../fagent-vello/vello_gpu_shaders"'
 ```
 
-**Tests.** `cargo test --release -p fagent-paint-vello --features gpu gentle_curve` draws three such
-shapes with `vello_cpu` and `vello_gpu`. `cargo test --release -p vello_common@0.4.0` runs upstream's.
+Then push here first, and set the new `rev` in FAgent.
 
-**License.** Its MIT notice is the one of `vello_gpu`, which goes with the web viewer's module (above).
-`web/tests/engine-package.test.mjs` fails if they ever differ.
+Everything that is upstream's keeps upstream's formatting and lints. To see the difference to a
+published crate:
 
-**Drop.** With 0.5.0 of all Vello crates: remove the directory and its lines in `Cargo.toml` and
-`spikes/native-icc-parity/Cargo.toml`, and keep the test.
+```sh
+crate=vello_gpu
+curl -sL "https://static.crates.io/crates/$crate/$crate-0.4.0.crate" | tar xz -C "$TMPDIR"
+diff -ru "$TMPDIR/$crate-0.4.0" "$crate"
+```
+
+## Moving to another version of Vello
+
+Replace the directories with the new version in one commit, without examples and lock files, and apply
+the differences above in the next ones. `vello_cpu` and `glifo` have to be of the release that goes with
+it. That can change exported pixels, so it is a decision of its own: 0.5.0 clips filter layers, as those
+of blurred shadows are, to what can reach the view (linebender/vello#2094), and 0.4.0 does not.
+
+A part can go when upstream has it: `parallel` and `path_run` when `vello_gpu` generates strips on
+several threads, `vello_common` with 0.5.0.
+
+## License
+
+[Apache 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), as Vello. The MIT notice has to be in every copy of a
+program that contains these crates.
