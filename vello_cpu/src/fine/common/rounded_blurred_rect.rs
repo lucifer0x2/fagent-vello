@@ -1,18 +1,14 @@
 // Copyright 2025 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Drawing blurred, rounded rectangles.
-//!
-//! Implementation is adapted from: <https://git.sr.ht/~raph/blurrr/tree/master/src/distfield.rs>.
+//! Drawing blurred, rounded rectangles, as `vello_common::blurred_rounded_rect` describes.
 
 use crate::fine::{NumericVec, PosExt, ShaderResultF32};
 use crate::kurbo::{Point, Vec2};
 use fearless_simd_macros::simd;
+use vello_common::blurred_rounded_rect::{Quadrature, Sliver};
 use vello_common::encode::EncodedBlurredRoundedRectangle;
 use vello_common::fearless_simd::{Simd, SimdBase, SimdFloat, f32x8, u8x16};
-
-#[cfg(not(feature = "std"))]
-use vello_common::kurbo::common::FloatFuncs as _;
 
 #[derive(Debug)]
 pub(crate) struct BlurredRoundedRectFiller<S: Simd> {
@@ -159,21 +155,7 @@ impl<S: Simd> Iterator for AlphaCalculator<S> {
         );
         let r = &self.r;
 
-        let y = j - r.v1 * r.height;
-        // Equivalent to r.r1 + y.abs() - (r.h * r.v1)
-        let y0 = r.r1 - r.h.mul_sub(r.v1, y.abs());
-        let y1 = y0.max(r.v0);
-
-        let x = i - r.v1 * r.width;
-        // Equivalent to r.r1 + x.abs() - (r.w * r.v1)
-        let x0 = r.r1 - r.w.mul_sub(r.v1, x.abs());
-        let x1 = x0.max(r.v0);
-        let d_pos = (x1.powf(r.exponent) + y1.powf(r.exponent)).powf(r.recip_exponent);
-        let d_neg = x0.max(y0).min(r.v0);
-        let d = d_pos + d_neg - r.r1;
-        let z = r.scale
-            * (f32x8::compute_erf7(self.simd, r.std_dev_inv * (r.min_edge + d))
-                - f32x8::compute_erf7(self.simd, r.std_dev_inv * d));
+        let z = r.coverage(i - r.half_width, j - r.half_height);
 
         self.cur_pos += 2.0 * self.x_advance;
 
@@ -183,51 +165,160 @@ impl<S: Simd> Iterator for AlphaCalculator<S> {
 
 #[derive(Debug)]
 struct SimdRoundedBlurredRect<S: Simd> {
-    pub exponent: f32,
-    pub recip_exponent: f32,
-    pub scale: f32x8<S>,
-    pub std_dev_inv: f32x8<S>,
-    pub min_edge: f32x8<S>,
-    pub w: f32x8<S>,
-    pub h: f32x8<S>,
-    pub width: f32x8<S>,
-    pub height: f32x8<S>,
-    pub r1: f32x8<S>,
-    pub v0: f32x8<S>,
-    pub v1: f32x8<S>,
+    half_width: f32x8<S>,
+    half_height: f32x8<S>,
+    std_dev_inv: f32x8<S>,
+    corners: [SimdCorner<S>; 4],
 }
 
 impl<S: Simd> SimdRoundedBlurredRect<S> {
     #[simd]
     fn new(s: S, encoded: &EncodedBlurredRoundedRectangle) -> Self {
-        let h = f32x8::splat(s, encoded.h);
-        let w = f32x8::splat(s, encoded.w);
-        let width = f32x8::splat(s, encoded.width);
-        let height = f32x8::splat(s, encoded.height);
-        let r1 = f32x8::splat(s, encoded.r1);
-        let exponent = encoded.exponent;
-        let recip_exponent = encoded.recip_exponent;
-        let scale = f32x8::splat(s, encoded.scale);
-        let min_edge = f32x8::splat(s, encoded.min_edge);
-        let std_dev_inv = f32x8::splat(s, encoded.std_dev_inv);
-        let v0 = f32x8::splat(s, 0.0);
-        let v1 = f32x8::splat(s, 0.5);
-
+        let half_width = 0.5 * encoded.width;
+        let half_height = 0.5 * encoded.height;
         Self {
-            exponent,
-            recip_exponent,
-            scale,
-            std_dev_inv,
-            min_edge,
-            w,
-            v0,
-            v1,
-            h,
-            width,
-            height,
-            r1,
+            half_width: f32x8::splat(s, half_width),
+            half_height: f32x8::splat(s, half_height),
+            std_dev_inv: f32x8::splat(s, encoded.std_dev_inv),
+            // Clockwise from the top left.
+            corners: [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map({
+                let mut radii = encoded.radii.into_iter();
+                move |(right, down)| {
+                    let radius = radii.next().unwrap_or_default();
+                    SimdCorner {
+                        radius,
+                        right: f32x8::splat(s, right),
+                        down: f32x8::splat(s, down),
+                        center_x: f32x8::splat(s, half_width - radius),
+                        center_y: f32x8::splat(s, half_height - radius),
+                        quadrature: Quadrature::new(radius * encoded.std_dev_inv),
+                        sliver: encoded.sliver,
+                        std_dev_inv: encoded.std_dev_inv,
+                    }
+                }
+            }),
         }
     }
+
+    /// How much there is of the blurred shape at a place that is `x` and `y` from its center.
+    #[inline(always)]
+    fn coverage(&self, x: f32x8<S>, y: f32x8<S>) -> f32x8<S> {
+        let along = |half: f32x8<S>, at: f32x8<S>| {
+            normal((half - at) * self.std_dev_inv) - normal((-half - at) * self.std_dev_inv)
+        };
+        let whole = along(self.half_width, x) * along(self.half_height, y);
+        let round = self.corners.iter().filter(|corner| corner.radius > 0.0);
+        round
+            .fold(whole, |left, corner| {
+                let x = x * corner.right - corner.center_x;
+                let y = y * corner.down - corner.center_y;
+                left - corner.missing(x, y, self.std_dev_inv) - corner.slivers(x, y)
+            })
+            .max(0.0)
+    }
+}
+
+/// One round corner.
+#[derive(Debug)]
+struct SimdCorner<S: Simd> {
+    radius: f32,
+    /// The direction from the center of the rectangle, 1 or -1.
+    right: f32x8<S>,
+    down: f32x8<S>,
+    /// The center of its arc, in that direction.
+    center_x: f32x8<S>,
+    center_y: f32x8<S>,
+    quadrature: Quadrature,
+    /// What it lacks besides, for a radius of 1.
+    sliver: Sliver,
+    std_dev_inv: f32,
+}
+
+impl<S: Simd> SimdCorner<S> {
+    /// The blur of the two slivers that the corner lacks besides, at `x` and `y` from its center.
+    #[inline(always)]
+    fn slivers(&self, x: f32x8<S>, y: f32x8<S>) -> f32x8<S> {
+        let simd = x.simd;
+        let splat = |value| f32x8::splat(simd, value);
+        if self.sliver.area <= 0.0 {
+            return splat(0.0);
+        }
+        // In standard deviations.
+        let scale = self.radius * self.std_dev_inv;
+        let variance = 1.0 + self.sliver.variance * scale * scale;
+        let (from_side, from_end) = (
+            splat(scale) - x * self.std_dev_inv,
+            splat(scale) - y * self.std_dev_inv,
+        );
+        let one = |along: f32x8<S>, inside: f32x8<S>| {
+            let along = along - splat(self.sliver.along * scale);
+            let inside = inside - splat(self.sliver.inside * scale);
+            decay((along * along / splat(variance) + inside * inside) * 0.5)
+        };
+        let both = one(from_side, from_end) + one(from_end, from_side);
+        both * (0.159_154_94 * self.sliver.area * scale * scale / variance.sqrt())
+    }
+
+    /// The blur of what the arc takes away from the rectangle, at `x` and `y` from its center.
+    #[inline(always)]
+    fn missing(&self, x: f32x8<S>, y: f32x8<S>, std_dev_inv: f32x8<S>) -> f32x8<S> {
+        let simd = x.simd;
+        let splat = |value| f32x8::splat(simd, value);
+        let one = splat(1.0);
+        let radius = splat(self.radius);
+        // The integral is along `v`. The corner is the same with its axes swapped.
+        let (u, v) = (x.max(y), x.min(y));
+        let reach = splat(self.quadrature.reach) / std_dev_inv;
+        // The arc is at `r (1 - t^2) / (1 + t^2)` across for `2 r t / (1 + t^2)` along.
+        let limit = |v: f32x8<S>| {
+            let sin = (v / radius).max(0.0).min(1.0);
+            sin / (one + (one - sin * sin).max(0.0).sqrt())
+        };
+        let (from, to) = (limit(v - reach), limit(v + reach));
+        let half = (to - from) * 0.5;
+        if simd.all_false_mask32x8(simd.simd_gt_f32x8(half, splat(0.0))) {
+            return splat(0.0);
+        }
+        let middle = (from + to) * 0.5;
+        let side = normal((radius - u) * std_dev_inv);
+        let mut sum = splat(0.0);
+        for &[position, weight] in self.quadrature.samples {
+            for t in [
+                middle + half * splat(position),
+                middle - half * splat(position),
+            ] {
+                let q = one / (one + t * t);
+                let cos = (one - t * t) * q;
+                let along = (radius * 2.0 * t * q - v) * std_dev_inv;
+                let across = side - normal((radius * cos - u) * std_dev_inv);
+                sum += splat(weight) * cos * q * decay(along * along * 0.5) * across;
+            }
+        }
+        // One over the square root of 2 pi, times the 2 of `dv = 2 r cos / (1 + t^2) dt`.
+        sum * half * radius * std_dev_inv * 0.797_884_6
+    }
+}
+
+/// The normal distribution, but for the 0.5 that is in both terms of a difference.
+#[inline(always)]
+fn normal<S: Simd>(x: f32x8<S>) -> f32x8<S> {
+    f32x8::compute_erf7(x.simd, x * core::f32::consts::FRAC_1_SQRT_2) * 0.5
+}
+
+/// `exp(-x)` for `x` from 0. Beyond 5 it is only as good as nothing.
+#[inline(always)]
+fn decay<S: Simd>(x: f32x8<S>) -> f32x8<S> {
+    let splat = |value| f32x8::splat(x.simd, value);
+    // A series for an eighth of it.
+    let e = x.min(16.0) * (-1.0 / 8.0);
+    let p = splat(1.0 / 120.0).mul_add(e, splat(1.0 / 24.0));
+    let p = p.mul_add(e, splat(1.0 / 6.0));
+    let p = p.mul_add(e, splat(0.5));
+    let p = p.mul_add(e, splat(1.0));
+    let p = p.mul_add(e, splat(1.0));
+    let p = p * p;
+    let p = p * p;
+    p * p
 }
 
 trait FloatExt<S: Simd> {
@@ -235,7 +326,6 @@ trait FloatExt<S: Simd> {
     // explanation of this approximation to the erf function.
     /// Approximate the erf function.
     fn compute_erf7(simd: S, x: Self) -> Self;
-    fn powf(self, x: f32) -> Self;
 }
 
 impl<S: Simd> FloatExt<S> for f32x8<S> {
@@ -254,19 +344,172 @@ impl<S: Simd> FloatExt<S> for f32x8<S> {
         let denom = x.mul_add(x, Self::splat(simd, 1.0)).sqrt();
         x / denom
     }
+}
 
-    #[inline]
-    fn powf(mut self, x: f32) -> Self {
-        // TODO: SIMD
-        self[0] = self[0].powf(x);
-        self[1] = self[1].powf(x);
-        self[2] = self[2].powf(x);
-        self[3] = self[3].powf(x);
-        self[4] = self[4].powf(x);
-        self[5] = self[5].powf(x);
-        self[6] = self[6].powf(x);
-        self[7] = self[7].powf(x);
+#[cfg(test)]
+mod tests {
+    use crate::kurbo::{Rect, RoundedRectRadii, Shape};
+    use crate::peniko::color::palette::css::BLACK;
+    use crate::{Pixmap, RenderContext, Resources};
+    use alloc::vec::Vec;
+    use core::f64::consts::{FRAC_PI_2, PI};
+    use vello_common::blurred_rounded_rect::{BlurredCorners, Sliver};
 
-        self
+    /// The error function, to many digits.
+    fn erf(x: f64) -> f64 {
+        let a = x.abs();
+        let sum = if a < 3.0 {
+            let (mut term, mut sum) = (a, a);
+            for n in 1..80 {
+                let n = f64::from(n);
+                term *= -a * a / n;
+                sum += term / (2.0 * n + 1.0);
+            }
+            sum * 2.0 / PI.sqrt()
+        } else {
+            let fraction = (1..60).rev().fold(0.0, |f, k| f64::from(k) / 2.0 / (a + f));
+            1.0 - (-a * a).exp() / PI.sqrt() / (a + fraction)
+        };
+        sum.copysign(x)
+    }
+
+    /// How much of the plane left of `x` a blur of deviation `s` shows at 0.
+    fn normal(x: f64, s: f64) -> f64 {
+        0.5 * erf(x / s / 2.0_f64.sqrt())
+    }
+
+    /// The Gaussian blur of the shape at `x`, `y`, with the arcs of its corners in many steps.
+    fn exact((width, height): (f64, f64), radii: [f64; 4], s: f64, (x, y): (f64, f64)) -> f64 {
+        let along = |side: f64, at: f64| normal(side - at, s) - normal(-at, s);
+        let mut sum = along(width, x) * along(height, y);
+        let places = [
+            (x, y),
+            (width - x, y),
+            (width - x, height - y),
+            (x, height - y),
+        ];
+        for ((x, y), r) in places.into_iter().zip(radii) {
+            let side = normal(x, s);
+            // Finer than the blur.
+            #[expect(clippy::cast_possible_truncation, reason = "a small number")]
+            let steps = (12.0 * r / s).clamp(60.0, 3000.0) as u32;
+            let step_width = FRAC_PI_2 / f64::from(steps);
+            for step in 0..steps {
+                let (sin, cos) = ((f64::from(step) + 0.5) * step_width).sin_cos();
+                let from_side = (r - r * sin - y) / s;
+                if from_side.abs() > 5.0 {
+                    continue;
+                }
+                let bell = (-0.5 * from_side * from_side).exp() / (s * (2.0 * PI).sqrt());
+                let missing = side - normal(x - (r - r * cos), s);
+                sum -= bell * missing * r * cos * step_width;
+            }
+        }
+        sum
+    }
+
+    /// Alpha of the pixels, up to 1 more on all sides than the blur reaches.
+    fn drawn(
+        size: (f64, f64),
+        corners: impl Into<BlurredCorners>,
+        s: f64,
+        invert: bool,
+    ) -> (Vec<u8>, u16, f64) {
+        let reach = (3.0 * s).ceil() + 1.0;
+        let area = Rect::new(0.0, 0.0, size.0 + 2.0 * reach, size.1 + 2.0 * reach);
+        #[expect(clippy::cast_possible_truncation, reason = "small whole numbers")]
+        let (width, height, std_dev) = (area.x1 as u16, area.y1 as u16, s as f32);
+        let mut context = RenderContext::new(width, height);
+        context.set_paint(BLACK);
+        let rect = Rect::from_origin_size((reach, reach), size);
+        context.fill_blurred_rounded_rect_in(&area.to_path(0.1), &rect, corners, std_dev, invert);
+        context.flush();
+        let mut pixmap = Pixmap::new(width, height);
+        context.render(&mut pixmap, &mut Resources::new());
+        let alpha = pixmap.data().iter().map(|pixel| pixel.a).collect();
+        (alpha, width, reach)
+    }
+
+    #[test]
+    fn a_computed_blur_is_the_gaussian_of_the_shape() {
+        let cases: [((f64, f64), [f64; 4]); 9] = [
+            ((60.0, 60.0), [30.0; 4]),
+            ((60.0, 60.0), [0.0; 4]),
+            ((90.0, 40.0), [20.0; 4]),
+            ((40.0, 90.0), [8.0; 4]),
+            ((200.0, 24.0), [12.0; 4]),
+            ((90.0, 70.0), [24.0, 24.0, 0.0, 0.0]),
+            ((90.0, 70.0), [70.0, 0.0, 0.0, 0.0]),
+            ((90.0, 70.0), [2.0, 40.0, 10.0, 25.0]),
+            ((300.0, 300.0), [150.0; 4]),
+        ];
+        for (size, radii) in cases {
+            let [a, b, c, d] = radii;
+            let corners = RoundedRectRadii::new(a, b, c, d);
+            for s in [0.7, 1.5, 3.0, 5.0, 8.0, 14.0, 30.0, 70.0] {
+                let (alpha, width, from) = drawn(size, corners, s, false);
+                let (inverse, ..) = drawn(size, corners, s, true);
+                let mut most = 0.0_f64;
+                // Not every pixel of the large ones.
+                for i in (0..alpha.len()).step_by((alpha.len() / 1500) | 1) {
+                    let (row, column) = (i / usize::from(width), i % usize::from(width));
+                    let place = (column as f64 + 0.5 - from, row as f64 + 0.5 - from);
+                    let is = 255.0 * exact(size, radii, s, place);
+                    most = most.max((f64::from(alpha[i]) - is).abs());
+                    let both = u16::from(alpha[i]) + u16::from(inverse[i]);
+                    assert!((254..=256).contains(&both), "{both} together");
+                }
+                // Half of it is for whole numbers.
+                assert!(
+                    most < 2.0,
+                    "{size:?} {radii:?} blurred by {s}: off by {most}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_corner_lacks_besides_its_arc_is_not_there() {
+        // A strip along each edge next to the corner, 1 wide and as long as the second number.
+        let (size, radii, from, long) = ((90.0, 70.0), [30.0, 0.0, 15.0, 30.0], 22.0, 16.0);
+        let corners = BlurredCorners {
+            radii: RoundedRectRadii::new(30.0, 0.0, 15.0, 30.0),
+            sliver: Sliver {
+                area: 16.0,
+                along: 30.0,
+                inside: 0.5,
+                variance: 16.0 * 16.0 / 12.0,
+            },
+        };
+        for s in [5.0, 9.0, 20.0] {
+            let (alpha, width, reach) = drawn(size, corners, s, false);
+            let between = |from: f64, to: f64, at: f64| normal(to - at, s) - normal(from - at, s);
+            let strips = |x: f64, y: f64, k: f64| {
+                let (from, to) = (from * k, (from + long) * k);
+                between(from, to, x) * between(0.0, k, y)
+                    + between(from, to, y) * between(0.0, k, x)
+            };
+            let (mut most, mut without) = (0.0_f64, 0.0_f64);
+            for i in (0..alpha.len()).step_by(7) {
+                let (row, column) = (i / usize::from(width), i % usize::from(width));
+                let (x, y) = (column as f64 + 0.5 - reach, row as f64 + 0.5 - reach);
+                let round = exact(size, radii, s, (x, y));
+                let is = round
+                    - strips(x, y, 1.0)
+                    - strips(size.0 - x, size.1 - y, 0.5)
+                    - strips(x, size.1 - y, 1.0);
+                most = most.max((f64::from(alpha[i]) - 255.0 * is).abs());
+                without = without.max(255.0 * (round - is));
+            }
+            assert!(most < 2.0, "blurred by {s}: off by {most} of {without}");
+            assert!(without > 3.0, "{without}");
+        }
+    }
+
+    #[test]
+    fn corners_have_room_beside_each_other() {
+        let (whole, ..) = drawn((60.0, 40.0), 20.0, 4.0, false);
+        let (large, ..) = drawn((60.0, 40.0), 500.0, 4.0, false);
+        assert_eq!(whole, large, "as in CSS");
     }
 }

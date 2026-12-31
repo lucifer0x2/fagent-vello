@@ -3,11 +3,11 @@
 
 //! Paints for drawing shapes.
 
-use crate::blurred_rounded_rect::BlurredRoundedRectangle;
+use crate::blurred_rounded_rect::{BlurredRoundedRectangle, Sliver, fitted};
 use crate::color::palette::css::BLACK;
 use crate::color::{ColorSpaceTag, HueDirection, Srgb, gradient};
 use crate::kurbo::{Affine, Point, Vec2};
-use crate::math::{FloatExt, compute_erf7};
+use crate::math::FloatExt;
 use crate::paint::{Image, ImageSource, IndexedPaint, Paint, PremulColor, Tint, TintMode};
 use crate::peniko::{ColorStop, ColorStops, Extend, Gradient, GradientKind, ImageQuality};
 use crate::util::f32_to_u8;
@@ -38,18 +38,6 @@ use peniko::kurbo::common::FloatFuncs as _;
 
 const DEGENERATE_THRESHOLD: f32 = 1.0e-6;
 const NUDGE_VAL: f32 = 1.0e-7;
-#[cfg(feature = "std")]
-fn exp(val: f32) -> f32 {
-    val.exp()
-}
-
-#[cfg(not(feature = "std"))]
-fn exp(val: f32) -> f32 {
-    #[cfg(feature = "libm")]
-    return libm::expf(val);
-    #[cfg(not(feature = "libm"))]
-    compile_error!("vello_common requires either the `std` or `libm` feature");
-}
 
 /// A trait for encoding paints.
 pub trait EncodeExt: private::Sealed {
@@ -889,26 +877,16 @@ pub struct GradientRange {
 /// An encoded blurred, rounded rectangle.
 #[derive(Debug)]
 pub struct EncodedBlurredRoundedRectangle {
-    /// An component for computing the blur effect.
-    pub exponent: f32,
-    /// An component for computing the blur effect.
-    pub recip_exponent: f32,
-    /// An component for computing the blur effect.
-    pub scale: f32,
-    /// An component for computing the blur effect.
-    pub std_dev_inv: f32,
-    /// An component for computing the blur effect.
-    pub min_edge: f32,
-    /// An component for computing the blur effect.
-    pub w: f32,
-    /// An component for computing the blur effect.
-    pub h: f32,
-    /// An component for computing the blur effect.
+    /// The width of the rectangle, whose top left corner is the origin.
     pub width: f32,
-    /// An component for computing the blur effect.
+    /// The height of the rectangle.
     pub height: f32,
-    /// An component for computing the blur effect.
-    pub r1: f32,
+    /// The radii of its corners, clockwise from the top left.
+    pub radii: [f32; 4],
+    /// What a corner with a radius of 1 lacks besides.
+    pub sliver: Sliver,
+    /// One over the standard deviation of the blur.
+    pub std_dev_inv: f32,
     /// Whether to paint the inverse (`1 - alpha`) of the blur coverage.
     ///
     /// When `true`, the paint is fully opaque outside the blurred rectangle and fades to
@@ -955,44 +933,20 @@ impl EncodeExt for BlurredRoundedRectangle {
 
         let width = rect.width() as f32;
         let height = rect.height() as f32;
-        let radius = self.radius.min(0.5 * width.min(height));
 
         // To avoid divide by 0; potentially should be a bigger number for antialiasing.
         let std_dev = self.std_dev.max(1e-6);
 
-        let min_edge = width.min(height);
-        let rmax = 0.5 * min_edge;
-        let r0 = radius.hypot(std_dev * 1.15).min(rmax);
-        let r1 = radius.hypot(std_dev * 2.0).min(rmax);
-
-        let exponent = 2.0 * r1 / r0;
-
-        let std_dev_inv = std_dev.recip();
-
-        // Pull in long end (make less eccentric).
-        let delta = 1.25
-            * std_dev
-            * (exp(-(0.5 * std_dev_inv * width).powi(2))
-                - exp(-(0.5 * std_dev_inv * height).powi(2)));
-        let w = width + delta.min(0.0);
-        let h = height - delta.max(0.0);
-
-        let recip_exponent = exponent.recip();
-        let scale = 0.5 * compute_erf7(std_dev_inv * 0.5 * (w.max(h) - 0.5 * radius));
+        let (radii, sliver) = fitted(self.corners, rect.width(), rect.height());
 
         let encoded = EncodedBlurredRoundedRectangle {
-            exponent,
-            recip_exponent,
             width,
             height,
-            scale,
-            r1,
-            std_dev_inv,
-            min_edge,
+            radii,
+            sliver,
+            std_dev_inv: std_dev.recip(),
             invert: self.invert,
             color: PremulColor::from_alpha_color(self.color),
-            w,
-            h,
             transform,
             x_advance,
             y_advance,
@@ -1599,7 +1553,7 @@ mod tests {
                 BlurredRoundedRectangle {
                     rect: Rect::new(0.0, 0.0, 10.0, 10.0),
                     color: GREEN,
-                    radius: 2.0,
+                    corners: 2.0.into(),
                     std_dev: 1.0,
                     invert: false,
                 }

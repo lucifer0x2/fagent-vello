@@ -1,7 +1,8 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! Shared encoded blurred rounded rectangle accessors and evaluation.
+//! Shared encoded blurred rounded rectangle accessors and evaluation, which
+//! `vello_common::blurred_rounded_rect` describes. Keep the samples and limits in sync with it.
 
 import package::helpers::paint::{PAINT_TEXTURE_INDEX_MASK, load_encoded_paint_texel};
 
@@ -80,56 +81,101 @@ fn get_blurred_rounded_rect_invert(texel1: vec4<u32>) -> u32 {
     return texel1.w;
 }
 
-fn get_blurred_rounded_rect_exponent(texel2: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel2.x);
+/// Half of the width, half of the height, and one over the standard deviation.
+fn get_blurred_rounded_rect_params(texel2: vec4<u32>) -> vec3<f32> {
+    return bitcast<vec3<f32>>(texel2.xyz);
 }
 
-fn get_blurred_rounded_rect_recip_exponent(texel2: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel2.y);
+/// Radii of the corners, clockwise from the top left.
+fn get_blurred_rounded_rect_radii(texel3: vec4<u32>) -> vec4<f32> {
+    return bitcast<vec4<f32>>(texel3);
 }
 
-fn get_blurred_rounded_rect_scale(texel2: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel2.z);
-}
-
-fn get_blurred_rounded_rect_std_dev_inv(texel2: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel2.w);
-}
-
-fn get_blurred_rounded_rect_min_edge(texel3: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel3.x);
-}
-
-fn get_blurred_rounded_rect_w(texel3: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel3.y);
-}
-
-fn get_blurred_rounded_rect_h(texel3: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel3.z);
-}
-
-fn get_blurred_rounded_rect_r1(texel3: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel3.w);
-}
-
-fn get_blurred_rounded_rect_width(texel4: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel4.x);
-}
-
-fn get_blurred_rounded_rect_height(texel4: vec4<u32>) -> f32 {
-    return bitcast<f32>(texel4.y);
+/// What a corner with a radius of 1 lacks besides: area, middle along the edge and from it, variance.
+fn get_blurred_rounded_rect_sliver(texel4: vec4<u32>) -> vec4<f32> {
+    return bitcast<vec4<f32>>(texel4);
 }
 
 // Approximation to erf used by Vello Classic and vello_cpu.
-fn erf7(x: f32) -> f32 {
-    let y = clamp(x * 1.1283791671, -100.0, 100.0);
+fn erf7(x: vec2<f32>) -> vec2<f32> {
+    let y = clamp(x * 1.1283791671, vec2<f32>(-100.0), vec2<f32>(100.0));
     let yy = y * y;
     let z = y + (0.24295 + (0.03395 + 0.0104 * yy) * yy) * (y * yy);
     return z / sqrt(1.0 + z * z);
 }
 
-// Approximation for the convolution of a gaussian filter with a rounded rectangle, modelled
-// after vello_cpu's blurred rounded rectangle painter rather than the Vello Classic shader.
+// The normal distribution, but for the 0.5 that is in both terms of a difference.
+fn normal(x: vec2<f32>) -> vec2<f32> {
+    return 0.5 * erf7(0.7071067812 * x);
+}
+
+// Two samples of a corner's integral, at `t` on the arc. `at` is the place that is looked at from
+// the center of the arc, and `side` what `normal` is at the straight edge.
+fn blurred_corner_samples(
+    t: vec2<f32>,
+    radius: f32,
+    at: vec2<f32>,
+    side: f32,
+    std_dev_inv: f32,
+) -> f32 {
+    let q = 1.0 / (1.0 + t * t);
+    let cosine = (1.0 - t * t) * q;
+    let along = (2.0 * radius * t * q - at.y) * std_dev_inv;
+    let across = side - normal((radius * cosine - at.x) * std_dev_inv);
+    return dot(cosine * q * exp(-0.5 * along * along), across);
+}
+
+// The blur of what a round corner takes away from the rectangle. `place` is seen from the center of
+// the arc, in the direction of the corner.
+fn blurred_corner(place: vec2<f32>, radius: f32, std_dev_inv: f32) -> f32 {
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    // The integral is along the second axis. The corner is the same with its axes swapped.
+    let at = vec2<f32>(max(place.x, place.y), min(place.x, place.y));
+    let is_small = radius * std_dev_inv <= 2.0;
+    let reach = select(2.8, 3.0, is_small) / std_dev_inv;
+    // The arc is at `r (1 - t^2) / (1 + t^2)` across for `2 r t / (1 + t^2)` along.
+    let sine = clamp(vec2<f32>(at.y - reach, at.y + reach) / radius, vec2<f32>(0.0), vec2<f32>(1.0));
+    let ends = sine / (1.0 + sqrt(max(1.0 - sine * sine, vec2<f32>(0.0))));
+    let half_length = 0.5 * (ends.y - ends.x);
+    if half_length <= 0.0 || at.x < -reach {
+        return 0.0;
+    }
+    let middle = 0.5 * (ends.x + ends.y);
+    let side = normal(vec2<f32>((radius - at.x) * std_dev_inv)).x;
+    let sides = vec2<f32>(half_length, -half_length);
+    var sum = 0.0;
+    if is_small {
+        sum = 0.6521451549 * blurred_corner_samples(middle + 0.3399810436 * sides, radius, at, side, std_dev_inv)
+            + 0.3478548451 * blurred_corner_samples(middle + 0.8611363116 * sides, radius, at, side, std_dev_inv);
+    } else {
+        sum = 0.3626837834 * blurred_corner_samples(middle + 0.1834346425 * sides, radius, at, side, std_dev_inv)
+            + 0.3137066459 * blurred_corner_samples(middle + 0.5255324099 * sides, radius, at, side, std_dev_inv)
+            + 0.2223810345 * blurred_corner_samples(middle + 0.7966664774 * sides, radius, at, side, std_dev_inv)
+            + 0.1012285363 * blurred_corner_samples(middle + 0.9602898565 * sides, radius, at, side, std_dev_inv);
+    }
+    // One over the square root of 2 pi, times the 2 of `dv = 2 r cos / (1 + t^2) dt`.
+    return 0.7978845608 * sum * half_length * radius * std_dev_inv;
+}
+
+// The blur of the two slivers that a corner with a radius of 1 lacks besides, scaled to `radius`.
+fn blurred_slivers(place: vec2<f32>, radius: f32, sliver: vec4<f32>, std_dev_inv: f32) -> f32 {
+    if radius <= 0.0 {
+        return 0.0;
+    }
+    // In standard deviations.
+    let scale = radius * std_dev_inv;
+    let variance = 1.0 + sliver.w * scale * scale;
+    // From the edges of the rectangle that meet in the corner.
+    let from_edges = scale - place * std_dev_inv;
+    let along = from_edges - sliver.y * scale;
+    let inside = from_edges.yx - sliver.z * scale;
+    let bells = exp(-0.5 * (along * along / variance + inside * inside));
+    return 0.1591549431 * sliver.x * scale * scale / sqrt(variance) * (bells.x + bells.y);
+}
+
+// The convolution of a gaussian filter with a rounded rectangle.
 fn calculate_blurred_rounded_rect(
     fragment_pos: vec2<f32>,
     texel0: vec4<u32>,
@@ -142,31 +188,31 @@ fn calculate_blurred_rounded_rect(
     let translate = get_blurred_rounded_rect_translate(texel1);
     let color = get_blurred_rounded_rect_color(texel1);
     let invert = get_blurred_rounded_rect_invert(texel1);
-    let exponent = get_blurred_rounded_rect_exponent(texel2);
-    let recip_exponent = get_blurred_rounded_rect_recip_exponent(texel2);
-    let scale = get_blurred_rounded_rect_scale(texel2);
-    let std_dev_inv = get_blurred_rounded_rect_std_dev_inv(texel2);
-    let min_edge = get_blurred_rounded_rect_min_edge(texel3);
-    let w = get_blurred_rounded_rect_w(texel3);
-    let h = get_blurred_rounded_rect_h(texel3);
-    let r1 = get_blurred_rounded_rect_r1(texel3);
-    let width = get_blurred_rounded_rect_width(texel4);
-    let height = get_blurred_rounded_rect_height(texel4);
+    let params = get_blurred_rounded_rect_params(texel2);
+    let radii = get_blurred_rounded_rect_radii(texel3);
+    let sliver = get_blurred_rounded_rect_sliver(texel4);
+    let half_size = params.xy;
+    let std_dev_inv = params.z;
 
-    let local_xy = transform * fragment_pos + translate;
-    // The 0.5 and 0.0 constants correspond to vello_cpu's v1 and v0 respectively.
-    let y = local_xy.y - 0.5 * height;
-    let y0 = r1 + abs(y) - 0.5 * h;
-    let y1 = max(y0, 0.0);
-
-    let x = local_xy.x - 0.5 * width;
-    let x0 = r1 + abs(x) - 0.5 * w;
-    let x1 = max(x0, 0.0);
-
-    let d_pos = pow(pow(x1, exponent) + pow(y1, exponent), recip_exponent);
-    let d_neg = min(max(x0, y0), 0.0);
-    let d = d_pos + d_neg - r1;
-    let blur_coverage = scale * (erf7(std_dev_inv * (min_edge + d)) - erf7(std_dev_inv * d));
+    // From the center of the rectangle.
+    let at = transform * fragment_pos + translate - half_size;
+    let along = normal((half_size - at) * std_dev_inv) - normal((-half_size - at) * std_dev_inv);
+    // From the center of each arc, in the direction of its corner.
+    let top_left = -at - half_size + radii.x;
+    let top_right = vec2<f32>(at.x, -at.y) - half_size + radii.y;
+    let bottom_right = at - half_size + radii.z;
+    let bottom_left = vec2<f32>(-at.x, at.y) - half_size + radii.w;
+    var missing = blurred_corner(top_left, radii.x, std_dev_inv)
+        + blurred_corner(top_right, radii.y, std_dev_inv)
+        + blurred_corner(bottom_right, radii.z, std_dev_inv)
+        + blurred_corner(bottom_left, radii.w, std_dev_inv);
+    if sliver.x > 0.0 {
+        missing += blurred_slivers(top_left, radii.x, sliver, std_dev_inv)
+            + blurred_slivers(top_right, radii.y, sliver, std_dev_inv)
+            + blurred_slivers(bottom_right, radii.z, sliver, std_dev_inv)
+            + blurred_slivers(bottom_left, radii.w, sliver, std_dev_inv);
+    }
+    let blur_coverage = max(along.x * along.y - missing, 0.0);
 
     // Invert alpha when `invert` flag is set
     let blur_alpha = select(blur_coverage, 1.0 - blur_coverage, invert != 0u);

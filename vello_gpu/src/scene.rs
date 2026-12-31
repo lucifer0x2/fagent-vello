@@ -16,7 +16,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
-use vello_common::blurred_rounded_rect::BlurredRoundedRectangle;
+use vello_common::blurred_rounded_rect::{BlurredCorners, BlurredRoundedRectangle};
 use vello_common::clip::{ClipRef, ClipShape};
 use vello_common::encode::{EncodeExt, EncodedPaint, invert_paint_transform};
 use vello_common::fearless_simd::Level;
@@ -920,11 +920,13 @@ impl Scene {
 
         self.with_optional_filter_or_blend_layer(|ctx| {
             let rect = rect.abs();
-            let Some(paint) = ctx.encode_blurred_rounded_rect(rect, radius, std_dev, false) else {
+            let Some(paint) =
+                ctx.encode_blurred_rounded_rect(rect, f64::from(radius).into(), std_dev, false)
+            else {
                 return;
             };
 
-            let kernel_size = 2.5 * std_dev;
+            let kernel_size = 3.0 * std_dev;
             let inflated_rect = rect.inflate(f64::from(kernel_size), f64::from(kernel_size));
 
             if let Some(bounds) = ctx.fast_rect_bounds(&inflated_rect) {
@@ -949,7 +951,7 @@ impl Scene {
         });
     }
 
-    /// Fill `path` with a blurred rounded rectangle with the given corner radius and standard
+    /// Fill `path` with a blurred rounded rectangle with the given corners and standard
     /// deviation.
     ///
     /// This effectively draws the blurred rounded rectangle clipped to `path`. If just the blurred
@@ -958,24 +960,24 @@ impl Scene {
     ///
     /// `path` is filled using the current fill rule.
     ///
-    /// The blurred rounded rectangle is `rect` with its corners rounded by `radius`, blurred by
+    /// The blurred rounded rectangle is `rect` with its corners rounded as `corners` says, blurred by
     /// a gaussian filter with a standard deviation of `std_dev`. Negative values of `std_dev`
     /// are treated as zero.
     ///
     /// When `invert` is `false`, the paint is applied with the coverage (`alpha`) of the blurred
-    /// rounded rectangle. Points which are more than approximately 2.5 times `std_dev` outside
+    /// rounded rectangle. Points which are more than approximately 3 times `std_dev` outside
     /// of the edges of `rect` will not be perceptibly painted to, but calculations will still
     /// be performed for them. So for performance reasons, `path` should not extend further
     /// than that.
     ///
     /// When `invert` is `true`, the inverse (`1 - alpha`) of that coverage is applied instead.
     /// The coverage then falls off towards the inside of `rect`, and is effectively full at
-    /// all points of `path` which are more than approximately 2.5 times `std_dev` outside of
+    /// all points of `path` which are more than approximately 3 times `std_dev` outside of
     /// the edges of `rect`. This means that the extent of the painted area is determined only
     /// by `path`, which can extend as far beyond `rect` as is needed.
     /// This can be used to implement inset box shadows, by using the box as `path`, the box
     /// shrunk by the spread of the shadow and translated by its offset as `rect`, and the
-    /// corner radius of the box reduced by the spread as `radius`.
+    /// radii of the box reduced by the spread as `corners`.
     ///
     /// This operation uses the current transform and paint transform. Like Vello CPU, it only
     /// uses solid paints; non-solid paints fall back to black.
@@ -984,7 +986,7 @@ impl Scene {
         &mut self,
         path: &BezPath,
         rect: &Rect,
-        radius: f32,
+        corners: impl Into<BlurredCorners>,
         std_dev: f32,
         invert: bool,
     ) {
@@ -996,8 +998,9 @@ impl Scene {
             return;
         }
 
+        let corners = corners.into();
         self.with_optional_filter_or_blend_layer(|ctx| {
-            let Some(paint) = ctx.encode_blurred_rounded_rect(rect.abs(), radius, std_dev, invert)
+            let Some(paint) = ctx.encode_blurred_rounded_rect(rect.abs(), corners, std_dev, invert)
             else {
                 return;
             };
@@ -1018,7 +1021,7 @@ impl Scene {
     fn encode_blurred_rounded_rect(
         &mut self,
         rect: Rect,
-        radius: f32,
+        corners: BlurredCorners,
         std_dev: f32,
         invert: bool,
     ) -> Option<Paint> {
@@ -1029,7 +1032,7 @@ impl Scene {
         let blurred_rect = BlurredRoundedRectangle {
             rect,
             color,
-            radius,
+            corners,
             std_dev,
             invert,
         };

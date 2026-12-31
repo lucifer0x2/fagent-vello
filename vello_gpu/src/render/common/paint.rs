@@ -191,14 +191,14 @@ pub(crate) struct GpuBlurredRoundedRect {
     pub color: u32,
     /// Whether to paint the inverse (`1 - alpha`) of the blur coverage
     pub invert: u32,
-    /// Blur parameters: exponent, reciprocal exponent, scale, and inverse standard deviation.
-    pub params0: [f32; 4],
-    /// Blur parameters: minimum edge length, adjusted width, adjusted height, and outer radius.
-    pub params1: [f32; 4],
-    /// Blur parameters [width, height].
-    pub size: [f32; 2],
+    /// Blur parameters: half of the width, half of the height, inverse standard deviation.
+    pub params: [f32; 3],
     /// Padding for 16-byte alignment.
-    pub _padding1: [u32; 2],
+    pub _padding: u32,
+    /// Corner radii, clockwise from the top left.
+    pub radii: [f32; 4],
+    /// Besides, for a radius of 1: area, middle along the edge and from it, variance.
+    pub sliver: [f32; 4],
 }
 
 /// GPU encoded linear gradient data.
@@ -472,15 +472,15 @@ pub(crate) fn encode_blurred_rounded_rect_paint(
         transform: rect.transform.as_coeffs().map(|x| x as f32),
         color: rect.color.as_premul_rgba8().to_u32(),
         invert: u32::from(rect.invert),
-        params0: [
-            rect.exponent,
-            rect.recip_exponent,
-            rect.scale,
-            rect.std_dev_inv,
+        params: [0.5 * rect.width, 0.5 * rect.height, rect.std_dev_inv],
+        _padding: 0,
+        radii: rect.radii,
+        sliver: [
+            rect.sliver.area,
+            rect.sliver.along,
+            rect.sliver.inside,
+            rect.sliver.variance,
         ],
-        params1: [rect.min_edge, rect.w, rect.h, rect.r1],
-        size: [rect.width, rect.height],
-        _padding1: [0, 0],
     })
 }
 
