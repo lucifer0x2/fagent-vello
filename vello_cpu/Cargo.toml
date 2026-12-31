@@ -130,6 +130,11 @@ version = "1.1.0"
 features = ["force_support_fallback"]
 default-features = false
 
+[dev-dependencies.vello_common]
+version = "0.4.0"
+features = ["probe"]
+default-features = false
+
 [lints.clippy]
 allow_attributes_without_reason = "warn"
 cargo_common_metadata = "warn"
